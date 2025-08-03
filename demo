@@ -1,0 +1,142 @@
+##############################################
+# Retail Sales Analysis with PySpark
+##############################################
+
+# 0. Import Libraries and Initialize Spark
+from pyspark.sql import SparkSession
+from pyspark.sql.types import (StructType, StructField, StringType, DoubleType, IntegerType)
+from pyspark.sql.functions import (col, when, isnan, lit, avg, sum, count, desc, regexp_replace, udf, rank, dense_rank)
+from pyspark.sql.window import Window
+
+# 1. Start Spark Session
+spark = SparkSession.builder \
+    .appName("BigMart Retail Sales Analysis") \
+    .getOrCreate()
+
+# 2. Define Schema for explicit type safety (optional, improves data quality)
+schema = StructType([
+    StructField("Item_Identifier", StringType(), True),
+    StructField("Item_Weight", DoubleType(), True),
+    StructField("Item_Fat_Content", StringType(), True),
+    StructField("Item_Visibility", DoubleType(), True),
+    StructField("Item_Type", StringType(), True),
+    StructField("Item_MRP", DoubleType(), True),
+    StructField("Outlet_Identifier", StringType(), True),
+    StructField("Outlet_Establishment_Year", IntegerType(), True),
+    StructField("Outlet_Size", StringType(), True),
+    StructField("Outlet_Location_Type", StringType(), True),
+    StructField("Outlet_Type", StringType(), True),
+    StructField("Item_Outlet_Sales", DoubleType(), True)
+])
+
+# 3. Read Data
+df = spark.read.csv("BigMart_Sales.csv", header=True, schema=schema)
+
+# 4. Data Exploration & Schema Inspection
+print("==== SCHEMA ====")
+df.printSchema()
+print("==== SAMPLE DATA ====")
+df.show(5, truncate=False)
+
+# 5. Data Quality: Handle Nulls, Duplicates, and Clean Text
+print("Initial Row Count:", df.count())
+df = df.dropDuplicates()
+print("Row Count After Dropping Duplicates:", df.count())
+
+# Handling nulls: Fill missing Outlet_Size with 'Unknown'
+df = df.fillna({'Outlet_Size': 'Unknown'})
+# Replace inconsistent fat content labels
+df = df.withColumn("Item_Fat_Content", regexp_replace(col("Item_Fat_Content"), "Low Fat|LF|low fat", "Low Fat"))
+df = df.withColumn("Item_Fat_Content", regexp_replace(col("Item_Fat_Content"), "Regular|reg", "Regular"))
+
+# 6. Data Type Conversions (if necessary)
+# Example: To ensure Item_Weight is always float
+df = df.withColumn("Item_Weight", col("Item_Weight").cast(DoubleType()))
+
+# 7. Feature Engineering
+# Create a new column showing how old an outlet is:
+df = df.withColumn("Outlet_Age", lit(2025) - col("Outlet_Establishment_Year"))
+
+# 8. Example Transformations: Select, Filter, Alias
+df.select("Item_Type", "Item_Outlet_Sales").show(3)
+df.filter(col("Item_Outlet_Sales") > 5000).select("Item_Identifier","Item_Outlet_Sales").show(3)
+df.select(col("Item_Identifier").alias("ProductID")).show(3)
+
+# 9. GroupBy & Aggregations: Best & Worst Performing Products and Stores
+# a) Find top 5 products by total sales
+print("Top 5 Products by Sales:")
+df.groupBy("Item_Identifier") \
+    .agg(sum("Item_Outlet_Sales").alias("Total_Sales")) \
+    .orderBy(desc("Total_Sales")) \
+    .show(5)
+
+# b) Find average sales by Outlet, Outlet Type, Item_Type
+print("Average Sales By Outlet:")
+df.groupBy("Outlet_Identifier") \
+    .agg(avg("Item_Outlet_Sales").alias("Avg_Sales")) \
+    .orderBy(desc("Avg_Sales")) \
+    .show(5)
+
+print("Average Sales By Outlet_Type and Item_Type:")
+df.groupBy("Outlet_Type","Item_Type") \
+    .agg(avg("Item_Outlet_Sales").alias("Avg_Sales")) \
+    .orderBy(desc("Avg_Sales")) \
+    .show(5)
+
+# 10. Joins: (Synthetic Demonstration)
+# Let's say we have an external outlet-metadata DataFrame
+outlet_data = [
+    ("OUT049", "Mumbai", "North"),
+    ("OUT018", "Delhi", "North"),
+    ("OUT010", "Chennai", "South"),
+]
+outlet_schema = StructType([
+    StructField("Outlet_Identifier", StringType(), True),
+    StructField("City", StringType(), True),
+    StructField("Region", StringType(), True)
+])
+df_outlet = spark.createDataFrame(outlet_data, schema=outlet_schema)
+# Join sales records with region/city info
+df_joined = df.join(df_outlet, on="Outlet_Identifier", how="left")
+df_joined.select("Outlet_Identifier","City","Region","Item_Outlet_Sales").show(5)
+
+# 11. UDF (User Defined Function): Categorize product as 'High', 'Medium', 'Low' price
+def price_bucket(mrp):
+    if mrp is None:
+        return "Unknown"
+    elif mrp >= 200:
+        return "High"
+    elif mrp >= 100:
+        return "Medium"
+    else:
+        return "Low"
+bucket_udf = udf(price_bucket, StringType())
+df = df.withColumn("MRP_Category", bucket_udf(col("Item_MRP")))
+df.select("Item_MRP","MRP_Category").show(5)
+
+# 12. Window Functions: Find Top-1 Selling Product Per Outlet
+window_spec = Window.partitionBy("Outlet_Identifier").orderBy(desc("Item_Outlet_Sales"))
+df_top_product_per_store = df.withColumn("rank", rank().over(window_spec)).filter(col("rank") == 1)
+print("Top Product Per Store:")
+df_top_product_per_store.select("Outlet_Identifier","Item_Identifier","Item_Outlet_Sales").show(5)
+
+# 13. Demonstrate .cache()/.persist()
+# If you need to reuse the cleaned DataFrame multiple times (as in ML workflow), cache to disk or memory
+df.cache()   # Or df.persist()
+
+# 14. Handling Nulls, Filling, and Dropping
+# a) Remove rows where Item_Weight is missing
+df_cleaned = df.dropna(subset=["Item_Weight"])
+# b) Fill all other string nulls with "Unknown"
+df_cleaned = df_cleaned.fillna("Unknown")
+
+# 15. Save Final Results
+df_top_product_per_store \
+    .write \
+    .mode("overwrite") \
+    .option("header","true") \
+    .csv("output/top_products_per_store")
+
+##############################################
+# END OF SCRIPT
+##############################################
